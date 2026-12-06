@@ -1,0 +1,32 @@
+{
+  "sources": [
+    {
+      "id": "cybercrime_portal",
+      "name": "National Cyber Crime Reporting Portal",
+      "kind": "portal",
+      "value": "https://cybercrime.gov.in/",
+      "description": "Official Government of India portal to report cyber frauds and suspicious communications."
+    },
+    {
+      "id": "helpline_1930",
+      "name": "Financial Cyber Fraud Helpline",
+      "kind": "helpline",
+      "value": "1930",
+      "description": "Official 24x7 national helpline for reporting financial cyber fraud in India."
+    },
+    {
+      "id": "rbi_kyc_advisory",
+      "name": "RBI KYC Fraud Advisory",
+      "kind": "advisory",
+      "value": "https://www.rbi.org.in/Scripts/BS_PressReleaseDisplay.aspx?prid=57244",
+      "description": "Reserve Bank of India press release warning citizens against KYC update frauds."
+    },
+    {
+      "id": "rbi_consumer_awareness",
+      "name": "RBI Consumer Awareness Advisory",
+      "kind": "advisory",
+      "value": "https://www.rbi.org.in/scripts/FS_PressRelease.aspx?prid=53185",
+      "description": "Reserve Bank of India consumer awareness advisory on digital financial safety."
+    }
+  ]
+}
