@@ -2,11 +2,16 @@
 
 from __future__ import annotations
 
+import atexit
+import contextlib
+import hashlib
 import io
 import os
 import wave
+from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Sequence
+from pathlib import Path
+from typing import Literal
 
 from dotenv import load_dotenv
 from google import genai
@@ -23,6 +28,7 @@ from schemas import (
 )
 
 DEFAULT_GEMINI_MODEL = "gemini-3.5-flash"
+DEFAULT_HTTP_TIMEOUT_MS = 30_000  # Bounded 30-second request timeout
 MAX_MESSAGE_CHARS = 8000
 
 MAX_IMAGE_BYTES = 5 * 1024 * 1024  # 5 MB per image
@@ -101,9 +107,72 @@ def _sanitize_error_message(message: str, api_key: str | None = None) -> str:
     return cleaned
 
 
+_ENV_FILE_PATH = Path(__file__).resolve().parent / ".env"
+_DOTENV_INITIALIZED = False
+_LAST_ENV_MTIME_NS: int | None = None
+_CLIENT_CACHE: dict[tuple[str, int], genai.Client] = {}
+
+_GENERATION_CONFIG = types.GenerateContentConfig(
+    system_instruction=SYSTEM_INSTRUCTION,
+    response_mime_type="application/json",
+    response_schema=GeminiScamAssessment,
+    temperature=0.1,
+)
+
+
+def _ensure_dotenv_loaded() -> None:
+    """Reload .env only on first access or when its modification timestamp changes."""
+    global _DOTENV_INITIALIZED, _LAST_ENV_MTIME_NS
+    try:
+        mtime_ns: int | None = _ENV_FILE_PATH.stat().st_mtime_ns
+    except OSError:
+        mtime_ns = None
+
+    if not _DOTENV_INITIALIZED:
+        if mtime_ns is not None:
+            load_dotenv(dotenv_path=_ENV_FILE_PATH, override=True)
+        else:
+            load_dotenv(override=False)
+        _DOTENV_INITIALIZED = True
+        _LAST_ENV_MTIME_NS = mtime_ns
+    elif mtime_ns != _LAST_ENV_MTIME_NS:
+        if mtime_ns is not None:
+            load_dotenv(dotenv_path=_ENV_FILE_PATH, override=True)
+        _LAST_ENV_MTIME_NS = mtime_ns
+
+
+def close_cached_clients() -> None:
+    """Close and release all cached Gemini HTTP clients cleanly."""
+    for client in list(_CLIENT_CACHE.values()):
+        close_fn = getattr(client, "close", None)
+        if callable(close_fn):
+            with contextlib.suppress(OSError, RuntimeError):
+                close_fn()
+    _CLIENT_CACHE.clear()
+
+
+atexit.register(close_cached_clients)
+
+
+def _get_genai_client(api_key: str, timeout_ms: int = DEFAULT_HTTP_TIMEOUT_MS) -> genai.Client:
+    """Return a cached genai.Client with bounded HTTP timeout, keyed by SHA-256 digest."""
+    key_digest = hashlib.sha256(api_key.encode("utf-8")).hexdigest()
+    cache_key = (key_digest, timeout_ms)
+    client = _CLIENT_CACHE.get(cache_key)
+    if client is None:
+        if len(_CLIENT_CACHE) >= 4:
+            close_cached_clients()
+        client = genai.Client(
+            api_key=api_key,
+            http_options=types.HttpOptions(timeout=timeout_ms),
+        )
+        _CLIENT_CACHE[cache_key] = client
+    return client
+
+
 def load_gemini_config() -> GeminiConfig:
     """Load GEMINI_API_KEY and GEMINI_MODEL from .env and environment variables."""
-    load_dotenv(override=True)
+    _ensure_dotenv_loaded()
     api_key = (os.getenv("GEMINI_API_KEY") or "").strip()
     model = (os.getenv("GEMINI_MODEL") or DEFAULT_GEMINI_MODEL).strip() or DEFAULT_GEMINI_MODEL
 
@@ -150,10 +219,14 @@ def _estimate_mp3_duration_seconds(data: bytes) -> float | None:
     total_seconds = 0.0
     frames = 0
     while pos + 4 <= length:
-        if data[pos] != 0xFF or (data[pos + 1] & 0xE0) != 0xE0:
+        sync_pos = data.find(b"\xff", pos)
+        if sync_pos == -1 or sync_pos + 4 > length:
+            break
+        pos = sync_pos
+        if (data[pos + 1] & 0xE0) != 0xE0:
             pos += 1
             continue
-        b1, b2, b3 = data[pos + 1], data[pos + 2], data[pos + 3]
+        b1, b2 = data[pos + 1], data[pos + 2]
         version_id = (b1 >> 3) & 0x03
         layer_id = (b1 >> 1) & 0x03
         bitrate_idx = (b2 >> 4) & 0x0F
@@ -354,57 +427,23 @@ def _build_multimodal_contents(
         )
 
     contents: list[object] = ["\n".join(instructions_block)]
-    for img in images:
-        contents.append(types.Part.from_bytes(data=img.data, mime_type=img.mime_type))
-    for aud in audios:
-        contents.append(types.Part.from_bytes(data=aud.data, mime_type=aud.mime_type))
+    contents.extend(
+        types.Part.from_bytes(data=img.data, mime_type=img.mime_type) for img in images
+    )
+    contents.extend(
+        types.Part.from_bytes(data=aud.data, mime_type=aud.mime_type) for aud in audios
+    )
     return contents
 
 
-def analyze_suspicious_submission(
-    message: str = "",
-    channel: MessageChannel = MessageChannel.SMS,
-    images: Sequence[MediaAttachment] | None = None,
-    audios: Sequence[MediaAttachment] | None = None,
-    output_language: OutputLanguage = OutputLanguage.ENGLISH,
-) -> GeminiScamAssessment:
-    """Analyze text, screenshot(s), and/or audio via Gemini and return validated Pydantic output."""
-    cleaned_message = (message or "").strip()
-    if len(cleaned_message) > MAX_MESSAGE_CHARS:
-        cleaned_message = cleaned_message[:MAX_MESSAGE_CHARS]
-
-    image_list = list(images or [])
-    audio_list = list(audios or [])
-
-    if not cleaned_message and not image_list and not audio_list:
-        raise GeminiInputError(
-            "Please paste a message, upload a screenshot, or record/upload audio before analyzing."
-        )
-    if len(image_list) > MAX_IMAGES_COUNT:
-        raise GeminiInputError(f"Please upload at most {MAX_IMAGES_COUNT} screenshots at a time.")
-    if len(audio_list) > MAX_AUDIOS_COUNT:
-        raise GeminiInputError(f"Please submit at most {MAX_AUDIOS_COUNT} audio clips at a time.")
-
-    config = load_gemini_config()
-    contents = _build_multimodal_contents(
-        cleaned_message=cleaned_message,
-        channel=channel,
-        images=image_list,
-        audios=audio_list,
-        output_language=output_language,
-    )
-
+def _invoke_gemini_model(config: GeminiConfig, contents: list[object]) -> str:
+    """Execute single bounded-timeout Gemini generate_content call using cached client."""
     try:
-        client = genai.Client(api_key=config.api_key)
+        client = _get_genai_client(config.api_key)
         response = client.models.generate_content(
             model=config.model,
             contents=contents,
-            config=types.GenerateContentConfig(
-                system_instruction=SYSTEM_INSTRUCTION,
-                response_mime_type="application/json",
-                response_schema=GeminiScamAssessment,
-                temperature=0.1,
-            ),
+            config=_GENERATION_CONFIG,
         )
     except genai_errors.APIError as exc:
         status_code = getattr(exc, "code", None)
@@ -432,7 +471,10 @@ def analyze_suspicious_submission(
     except Exception as exc:
         safe_detail = _sanitize_error_message(str(exc), config.api_key)
         lowered = safe_detail.lower()
-        if any(tok in lowered for tok in ("getaddrinfo", "connect", "timed out", "timeout", "network", "ssl")):
+        if any(
+            tok in lowered
+            for tok in ("getaddrinfo", "connect", "timed out", "timeout", "network", "ssl")
+        ):
             raise GeminiNetworkError(
                 "Network error while contacting Gemini. Check your internet connection and try again."
             ) from exc
@@ -446,6 +488,39 @@ def analyze_suspicious_submission(
             "Gemini returned an empty or safety-filtered response. Please use the local red-flag "
             "check and emergency 1930 guidance below."
         )
+    return raw_text
+
+
+def analyze_suspicious_submission(
+    message: str = "",
+    channel: MessageChannel = MessageChannel.SMS,
+    images: Sequence[MediaAttachment] | None = None,
+    audios: Sequence[MediaAttachment] | None = None,
+    output_language: OutputLanguage = OutputLanguage.ENGLISH,
+) -> GeminiScamAssessment:
+    """Analyze text, screenshot(s), and/or audio via Gemini and return validated Pydantic output."""
+    cleaned_message = (message or "").strip()[:MAX_MESSAGE_CHARS]
+    image_list = list(images or [])
+    audio_list = list(audios or [])
+
+    if not cleaned_message and not image_list and not audio_list:
+        raise GeminiInputError(
+            "Please paste a message, upload a screenshot, or record/upload audio before analyzing."
+        )
+    if len(image_list) > MAX_IMAGES_COUNT:
+        raise GeminiInputError(f"Please upload at most {MAX_IMAGES_COUNT} screenshots at a time.")
+    if len(audio_list) > MAX_AUDIOS_COUNT:
+        raise GeminiInputError(f"Please submit at most {MAX_AUDIOS_COUNT} audio clips at a time.")
+
+    config = load_gemini_config()
+    contents = _build_multimodal_contents(
+        cleaned_message=cleaned_message,
+        channel=channel,
+        images=image_list,
+        audios=audio_list,
+        output_language=output_language,
+    )
+    raw_text = _invoke_gemini_model(config, contents)
 
     try:
         parsed = GeminiScamAssessment.model_validate_json(raw_text)
@@ -455,16 +530,13 @@ def analyze_suspicious_submission(
             "Please retry or rely on the local safety check below."
         ) from exc
 
-    # Ensure sources_analyzed accurately reflects the submitted modalities.
-    expected_sources: list[str] = []
-    if cleaned_message:
-        expected_sources.append("text")
-    if image_list:
-        expected_sources.append("screenshot")
-    if audio_list:
-        expected_sources.append("audio")
     if not parsed.sources_analyzed:
-        parsed.sources_analyzed = expected_sources  # type: ignore[assignment]
+        source_flags: tuple[tuple[Literal["text", "screenshot", "audio"], bool], ...] = (
+            ("text", bool(cleaned_message)),
+            ("screenshot", bool(image_list)),
+            ("audio", bool(audio_list)),
+        )
+        parsed.sources_analyzed = [src for src, present in source_flags if present]
     if not parsed.preferred_output_language:
         parsed.preferred_output_language = output_language.value
 

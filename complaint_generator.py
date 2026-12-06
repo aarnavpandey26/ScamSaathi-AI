@@ -10,17 +10,19 @@ from __future__ import annotations
 import json
 import textwrap
 from datetime import datetime
-from typing import Optional
+from typing import Any
 
 from actions import OFFICIAL_HELPLINE, OFFICIAL_PORTAL_URL
 from schemas import (
-    GeminiScamAssessment,
     MessageChannel,
     OutputLanguage,
     RiskAssessmentResult,
     ScamCategory,
     UserExposureState,
 )
+
+_WRAP_70 = textwrap.TextWrapper(width=70)
+_WRAP_66 = textwrap.TextWrapper(width=66)
 
 # ---------------------------------------------------------------------------
 # Pydantic-free dataclass for complaint inputs supplied by the user via the UI
@@ -65,7 +67,7 @@ _CONFIRMATION_TAG = {
 }
 
 
-def _safe(value: Optional[str], fallback: str = "Not specified") -> str:
+def _safe(value: str | None, fallback: str = "Not specified") -> str:
     """Return value if non-empty, else fallback. Never invent data."""
     v = (value or "").strip()
     return v if v else fallback
@@ -93,34 +95,66 @@ def _build_missing_info_list(
     audio_confirmed: bool,
 ) -> list[str]:
     """Return items that could not be verified from submitted inputs."""
-    missing: list[str] = []
-
     a = result.assessment
-    missing.extend(a.missing_context_or_uncertainties)
+    missing: list[str] = list(a.missing_context_or_uncertainties)
 
-    if not inputs.incident_date:
-        missing.append("Exact date of the incident (not provided by user).")
-    if not inputs.incident_time:
-        missing.append("Exact time of the incident (not provided by user).")
-    if not inputs.financial_loss_inr:
-        missing.append("Financial loss amount in INR (not provided — do not assume).")
-    if not inputs.utr_reference:
-        missing.append("UPI transaction ID / UTR reference number (not provided).")
-    if not inputs.sender_contact:
-        missing.append("Sender phone number, WhatsApp number, email, or UPI ID.")
-    if not inputs.bank_name:
-        missing.append("Name of the bank or payment platform involved.")
+    required_fields = (
+        (inputs.incident_date, "Exact date of the incident (not provided by user)."),
+        (inputs.incident_time, "Exact time of the incident (not provided by user)."),
+        (inputs.financial_loss_inr, "Financial loss amount in INR (not provided — do not assume)."),
+        (inputs.utr_reference, "UPI transaction ID / UTR reference number (not provided)."),
+        (inputs.sender_contact, "Sender phone number, WhatsApp number, email, or UPI ID."),
+        (inputs.bank_name, "Name of the bank or payment platform involved."),
+    )
+    missing.extend(msg for val, msg in required_fields if not val)
 
     if "screenshot" in a.sources_analyzed and not screenshot_confirmed:
         missing.append("Screenshot text has not been confirmed by the user — treat as unverified.")
     if "audio" in a.sources_analyzed and not audio_confirmed:
         missing.append("Audio transcript has not been confirmed by the user — treat as unverified.")
-
     if a.contradictory_information:
-        for c in a.contradictory_information:
-            missing.append(f"Contradiction detected: {c}")
+        missing.extend(f"Contradiction detected: {c}" for c in a.contradictory_information)
 
     return missing
+
+
+def _append_evidence_section(
+    lines: list[str],
+    result: RiskAssessmentResult,
+    inputs: ComplaintUserInputs,
+    screenshot_confirmed: bool,
+    audio_confirmed: bool,
+    confirmed_screenshot_text: str | None,
+    confirmed_audio_transcript: str | None,
+) -> None:
+    """Append Section 6 (Available Evidence) to complaint draft lines."""
+    a = result.assessment
+    sources_text = ", ".join(a.sources_analyzed) if a.sources_analyzed else "text"
+    lines.extend([_SECTION_DIVIDER, "", "SECTION 6 — AVAILABLE EVIDENCE", "", f"  Input modalities analyzed: {sources_text}", ""])
+
+    if "screenshot" in a.sources_analyzed:
+        ss_raw = confirmed_screenshot_text if confirmed_screenshot_text is not None else a.extracted_screenshot_text
+        lines.append(f"  Screenshot text {_CONFIRMATION_TAG[screenshot_confirmed]}:")
+        lines.extend(f"    {ln}" for ln in _safe(ss_raw, "No text could be extracted.").splitlines())
+        lines.append("")
+
+    if "audio" in a.sources_analyzed:
+        au_raw = confirmed_audio_transcript if confirmed_audio_transcript is not None else a.audio_transcript
+        lines.append(f"  Audio transcript {_CONFIRMATION_TAG[audio_confirmed]}:")
+        lines.extend(f"    {ln}" for ln in _safe(au_raw, "No transcript available.").splitlines())
+        lines.append("")
+
+    if inputs.available_evidence:
+        lines.append("  Other evidence described by user:")
+        lines.extend(f"  {para}" for para in _WRAP_70.wrap(inputs.available_evidence))
+        lines.append("")
+
+    if result.triggered_indicators:
+        lines.append("  Rule-based risk indicators confirmed against submitted input:")
+        for ti in result.triggered_indicators:
+            lines.append(f"    [{ti.weight} pts] {ti.label}")
+            lines.append(f"      Evidence: {ti.evidence_excerpt[:120]}")
+        lines.append("")
 
 
 def generate_complaint_txt(
@@ -130,19 +164,14 @@ def generate_complaint_txt(
     screenshot_confirmed: bool = False,
     audio_confirmed: bool = False,
     channel: MessageChannel = MessageChannel.OTHER,
+    *,
+    confirmed_screenshot_text: str | None = None,
+    confirmed_audio_transcript: str | None = None,
+    precomputed_missing: list[str] | None = None,
 ) -> str:
-    """
-    Build a plain-text complaint draft.
-
-    Contains only information from submitted inputs or explicitly provided by the user.
-    Nothing is invented. All AI extractions are tagged as unconfirmed unless the user
-    confirmed them.
-    """
+    """Build a plain-text complaint draft from verified inputs without inventing data."""
     a = result.assessment
     generated_at = datetime.now().strftime("%d %B %Y, %I:%M %p")
-
-    screenshot_tag = _CONFIRMATION_TAG[screenshot_confirmed]
-    audio_tag = _CONFIRMATION_TAG[audio_confirmed]
 
     lines: list[str] = [
         "CYBERCRIME COMPLAINT DRAFT",
@@ -162,24 +191,24 @@ def generate_complaint_txt(
         f"  Claimed Organization     : {_safe(a.claimed_organization)}",
         f"  Detected Language        : {a.detected_language}",
         f"  Heuristic Warning Score  : {result.risk_level} ({result.risk_score}/100)",
-        f"    (Rule-based warning indicators only — NOT a verified fraud probability)",
+        "    (Rule-based warning indicators only — NOT a verified fraud probability)",
         "",
-        "  Incident Date : " + (_safe(inputs.incident_date, "NOT PROVIDED — please add")),
-        "  Incident Time : " + (_safe(inputs.incident_time, "NOT PROVIDED — please add")),
+        "  Incident Date : " + _safe(inputs.incident_date, "NOT PROVIDED — please add"),
+        "  Incident Time : " + _safe(inputs.incident_time, "NOT PROVIDED — please add"),
         "",
         _SECTION_DIVIDER,
         "",
         "SECTION 2 — FINANCIAL DETAILS",
         "",
-        "  Financial Loss (INR) : " + (_safe(inputs.financial_loss_inr, "NOT PROVIDED — do not assume any amount")),
-        "  Bank / Platform      : " + (_safe(inputs.bank_name, "NOT PROVIDED")),
-        "  UTR / Transaction ID : " + (_safe(inputs.utr_reference, "NOT PROVIDED")),
+        "  Financial Loss (INR) : " + _safe(inputs.financial_loss_inr, "NOT PROVIDED — do not assume any amount"),
+        "  Bank / Platform      : " + _safe(inputs.bank_name, "NOT PROVIDED"),
+        "  UTR / Transaction ID : " + _safe(inputs.utr_reference, "NOT PROVIDED"),
         "",
         _SECTION_DIVIDER,
         "",
         "SECTION 3 — SENDER INFORMATION",
         "",
-        "  Sender Contact (phone / email / UPI ID) : " + (_safe(inputs.sender_contact, "NOT PROVIDED")),
+        "  Sender Contact (phone / email / UPI ID) : " + _safe(inputs.sender_contact, "NOT PROVIDED"),
         "",
         _SECTION_DIVIDER,
         "",
@@ -187,94 +216,36 @@ def generate_complaint_txt(
         "",
     ]
 
-    # Plain-language summary from Gemini (or fallback)
     summary = _safe(a.summary_plain_language, "No summary available from AI analysis.")
-    for para in textwrap.wrap(summary, width=70):
-        lines.append(f"  {para}")
+    lines.extend(f"  {para}" for para in _WRAP_70.wrap(summary))
     lines.append("")
 
     if inputs.additional_details:
         lines.append("  Additional details provided by user:")
-        for para in textwrap.wrap(inputs.additional_details, width=70):
-            lines.append(f"  {para}")
+        lines.extend(f"  {para}" for para in _WRAP_70.wrap(inputs.additional_details))
         lines.append("")
 
-    # Suspicious requests extracted from AI
-    if a.suspicious_requests:
-        lines.append("  Suspicious requests observed in the message:")
-        for req in a.suspicious_requests:
-            lines.append(f"    - {req}")
-        lines.append("")
+    for heading, items in (
+        ("Suspicious requests observed in the message:", a.suspicious_requests),
+        ("Payment demands observed:", a.payment_demands),
+        ("Suspicious links observed (defanged — do not visit):", result.defanged_links),
+    ):
+        if items:
+            lines.append(f"  {heading}")
+            lines.extend(f"    - {item}" for item in items)
+            lines.append("")
 
-    # Payment demands
-    if a.payment_demands:
-        lines.append("  Payment demands observed:")
-        for pd in a.payment_demands:
-            lines.append(f"    - {pd}")
-        lines.append("")
-
-    # Links (defanged — never clickable)
-    if result.defanged_links:
-        lines.append("  Suspicious links observed (defanged — do not visit):")
-        for lnk in result.defanged_links:
-            lines.append(f"    - {lnk}")
-        lines.append("")
-
-    lines += [
-        _SECTION_DIVIDER,
-        "",
-        "SECTION 5 — ACTIONS ALREADY TAKEN BY USER",
-        "",
-    ]
-    lines.append(_exposure_summary(exposure))
-    lines.append("")
-
+    lines.extend([_SECTION_DIVIDER, "", "SECTION 5 — ACTIONS ALREADY TAKEN BY USER", "", _exposure_summary(exposure), ""])
     if inputs.actions_already_taken:
         lines.append("  Additional actions taken (as described by user):")
-        for para in textwrap.wrap(inputs.actions_already_taken, width=70):
-            lines.append(f"  {para}")
+        lines.extend(f"  {para}" for para in _WRAP_70.wrap(inputs.actions_already_taken))
         lines.append("")
 
-    lines += [
-        _SECTION_DIVIDER,
-        "",
-        "SECTION 6 — AVAILABLE EVIDENCE",
-        "",
-    ]
+    _append_evidence_section(
+        lines, result, inputs, screenshot_confirmed, audio_confirmed, confirmed_screenshot_text, confirmed_audio_transcript
+    )
 
-    sources_text = ", ".join(a.sources_analyzed) if a.sources_analyzed else "text"
-    lines.append(f"  Input modalities analyzed: {sources_text}")
-    lines.append("")
-
-    if "screenshot" in a.sources_analyzed:
-        lines.append(f"  Screenshot text {screenshot_tag}:")
-        ss_text = _safe(a.extracted_screenshot_text, "No text could be extracted.")
-        for line in ss_text.splitlines():
-            lines.append(f"    {line}")
-        lines.append("")
-
-    if "audio" in a.sources_analyzed:
-        lines.append(f"  Audio transcript {audio_tag}:")
-        aud_text = _safe(a.audio_transcript, "No transcript available.")
-        for line in aud_text.splitlines():
-            lines.append(f"    {line}")
-        lines.append("")
-
-    if inputs.available_evidence:
-        lines.append("  Other evidence described by user:")
-        for para in textwrap.wrap(inputs.available_evidence, width=70):
-            lines.append(f"  {para}")
-        lines.append("")
-
-    # Triggered risk indicators as evidence items
-    if result.triggered_indicators:
-        lines.append("  Rule-based risk indicators confirmed against submitted input:")
-        for ti in result.triggered_indicators:
-            lines.append(f"    [{ti.weight} pts] {ti.label}")
-            lines.append(f"      Evidence: {ti.evidence_excerpt[:120]}")
-        lines.append("")
-
-    lines += [
+    lines.extend([
         _SECTION_DIVIDER,
         "",
         "SECTION 7 — MISSING OR UNCERTAIN INFORMATION",
@@ -282,23 +253,26 @@ def generate_complaint_txt(
         "  The following could NOT be verified from the submitted inputs alone.",
         "  Do NOT invent this information — gather it from your records before filing:",
         "",
-    ]
-    missing = _build_missing_info_list(result, inputs, screenshot_confirmed, audio_confirmed)
+    ])
+    missing = (
+        precomputed_missing
+        if precomputed_missing is not None
+        else _build_missing_info_list(result, inputs, screenshot_confirmed, audio_confirmed)
+    )
     if missing:
         for item in missing:
-            for para in textwrap.wrap(item, width=66):
-                lines.append(f"    - {para}")
+            lines.extend(f"    - {para}" for para in _WRAP_66.wrap(item))
     else:
         lines.append("    None explicitly flagged.")
     lines.append("")
 
-    lines += [
+    lines.extend([
         _SECTION_DIVIDER,
         "",
         "SECTION 8 — HOW TO SUBMIT THIS COMPLAINT",
         "",
         f"  1. Report online : {OFFICIAL_PORTAL_URL}",
-        f"  2. Financial fraud helpline : {OFFICIAL_HELPLINE} (24×7)",
+        f"  2. Financial fraud helpline : {OFFICIAL_HELPLINE} (24x7)",
         "  3. Contact your bank using the official number on the back of",
         "     your debit/credit card or bank passbook.",
         "  4. Visit your nearest police station with printed copies of",
@@ -307,7 +281,7 @@ def generate_complaint_txt(
         "  REMINDER: ScamSaathi AI never files complaints automatically.",
         "  This draft has NOT been submitted anywhere.",
         _SECTION_DIVIDER,
-    ]
+    ])
 
     return "\n".join(lines)
 
@@ -319,22 +293,31 @@ def generate_complaint_json(
     screenshot_confirmed: bool = False,
     audio_confirmed: bool = False,
     channel: MessageChannel = MessageChannel.OTHER,
+    *,
+    confirmed_screenshot_text: str | None = None,
+    confirmed_audio_transcript: str | None = None,
+    precomputed_missing: list[str] | None = None,
 ) -> str:
     """Build a structured JSON complaint draft for machine-readable download."""
     a = result.assessment
     generated_at = datetime.now().strftime("%Y-%m-%dT%H:%M:%S")
+    missing = (
+        precomputed_missing
+        if precomputed_missing is not None
+        else _build_missing_info_list(result, inputs, screenshot_confirmed, audio_confirmed)
+    )
+    ss_content = (
+        confirmed_screenshot_text
+        if confirmed_screenshot_text is not None
+        else a.extracted_screenshot_text
+    )
+    au_content = (
+        confirmed_audio_transcript
+        if confirmed_audio_transcript is not None
+        else a.audio_transcript
+    )
 
-    missing = _build_missing_info_list(result, inputs, screenshot_confirmed, audio_confirmed)
-
-    exposure_flags = {
-        "clicked_link": exposure.clicked_link,
-        "installed_app": exposure.installed_app,
-        "shared_sensitive_info": exposure.shared_sensitive_info,
-        "transferred_money": exposure.transferred_money,
-        "experiencing_coercion": exposure.experiencing_coercion,
-    }
-
-    payload: dict = {
+    payload: dict[str, Any] = {
         "draft_notice": (
             "This is a ScamSaathi AI complaint DRAFT only. "
             "It has NOT been submitted. Review, correct, and file at cybercrime.gov.in."
@@ -370,18 +353,24 @@ def generate_complaint_json(
             "additional_details_user_provided": inputs.additional_details or None,
         },
         "user_exposure": {
-            "actions_taken": exposure_flags,
+            "actions_taken": {
+                "clicked_link": exposure.clicked_link,
+                "installed_app": exposure.installed_app,
+                "shared_sensitive_info": exposure.shared_sensitive_info,
+                "transferred_money": exposure.transferred_money,
+                "experiencing_coercion": exposure.experiencing_coercion,
+            },
             "additional_actions_user_provided": inputs.actions_already_taken or None,
         },
         "evidence": {
             "sources_analyzed": a.sources_analyzed,
             "screenshot_text": {
-                "content": a.extracted_screenshot_text or None,
+                "content": ss_content or None,
                 "confirmed_by_user": screenshot_confirmed,
                 "confirmation_notice": _CONFIRMATION_TAG[screenshot_confirmed],
             },
             "audio_transcript": {
-                "content": a.audio_transcript or None,
+                "content": au_content or None,
                 "confirmed_by_user": audio_confirmed,
                 "confirmation_notice": _CONFIRMATION_TAG[audio_confirmed],
             },
@@ -423,23 +412,23 @@ _FAMILY_INTRO: dict[str, str] = {
 
 _FAMILY_FOOTER: dict[str, str] = {
     "English": (
-        f"\n📞 If you lost money or shared bank details, call 1930 (24×7) immediately.\n"
-        f"🌐 Official complaint portal: cybercrime.gov.in\n"
+        "\n📞 If you lost money or shared bank details, call 1930 (24x7) immediately.\n"
+        "🌐 Official complaint portal: cybercrime.gov.in\n"
         "🏦 Also call your bank using the number on the back of your card."
     ),
     "Hindi": (
-        f"\n📞 अगर पैसे गए या बैंक जानकारी शेयर हुई, तो तुरंत 1930 (24×7) पर कॉल करें।\n"
-        f"🌐 शिकायत पोर्टल: cybercrime.gov.in\n"
+        "\n📞 अगर पैसे गए या बैंक जानकारी शेयर हुई, तो तुरंत 1930 (24x7) पर कॉल करें।\n"
+        "🌐 शिकायत पोर्टल: cybercrime.gov.in\n"
         "🏦 अपने डेबिट/क्रेडिट कार्ड के पीछे लिखे नंबर से बैंक को भी कॉल करें।"
     ),
     "Marathi": (
-        f"\n📞 पैसे गेले किंवा बँकेची माहिती शेअर झाली असल्यास, लगेच 1930 (24×7) वर कॉल करा।\n"
-        f"🌐 तक्रार पोर्टल: cybercrime.gov.in\n"
+        "\n📞 पैसे गेले किंवा बँकेची माहिती शेअर झाली असल्यास, लगेच 1930 (24x7) वर कॉल करा।\n"
+        "🌐 तक्रार पोर्टल: cybercrime.gov.in\n"
         "🏦 तुमच्या कार्डाच्या मागे असलेल्या नंबरवरून बँकेला देखील कॉल करा।"
     ),
     "Hinglish": (
-        f"\n📞 Agar paise gaye ya bank details share hui, toh turant 1930 (24×7) par call karein.\n"
-        f"🌐 Complaint portal: cybercrime.gov.in\n"
+        "\n📞 Agar paise gaye ya bank details share hui, toh turant 1930 (24x7) par call karein.\n"
+        "🌐 Complaint portal: cybercrime.gov.in\n"
         "🏦 Apne card ke peeche likhe official number se bank ko bhi call karein."
     ),
 }
@@ -785,7 +774,7 @@ _DEFAULT_WARNING: dict[str, str] = {
 def generate_family_warning(
     result: RiskAssessmentResult,
     language: OutputLanguage = OutputLanguage.ENGLISH,
-    claimed_organization: Optional[str] = None,
+    claimed_organization: str | None = None,
 ) -> str:
     """
     Build a plain-text family protection warning using deterministic multilingual templates.

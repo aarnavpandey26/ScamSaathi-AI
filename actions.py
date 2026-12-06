@@ -5,9 +5,9 @@ from __future__ import annotations
 import io
 import json
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
-
-from PIL import Image, ImageDraw, ImageFont
+from typing import Literal
 
 from schemas import (
     MediaAttachment,
@@ -57,23 +57,30 @@ _FALLBACK_TRUSTED_SOURCES: dict[str, TrustedSourceRef] = {
 }
 
 
-def load_trusted_sources() -> dict[str, TrustedSourceRef]:
-    """Load hardcoded official sources from trusted_sources.json with verified fallback."""
+@lru_cache(maxsize=1)
+def _load_trusted_sources_cached() -> tuple[tuple[str, TrustedSourceRef], ...]:
+    """Load hardcoded official sources from trusted_sources.json once as an immutable tuple."""
     sources_path = Path(__file__).resolve().parent / "trusted_sources.json"
     loaded: dict[str, TrustedSourceRef] = dict(_FALLBACK_TRUSTED_SOURCES)
-    if not sources_path.exists():
-        return loaded
+    if sources_path.exists():
+        try:
+            payload = json.loads(sources_path.read_text(encoding="utf-8"))
+            for item in payload.get("sources", []):
+                ref = TrustedSourceRef.model_validate(item)
+                # Enforce exact trusted values so external overrides cannot alter official targets.
+                if (
+                    ref.id in _FALLBACK_TRUSTED_SOURCES
+                    and ref.value == _FALLBACK_TRUSTED_SOURCES[ref.id].value
+                ):
+                    loaded[ref.id] = ref
+        except (OSError, json.JSONDecodeError, ValueError, TypeError):
+            loaded = dict(_FALLBACK_TRUSTED_SOURCES)
+    return tuple(loaded.items())
 
-    try:
-        payload = json.loads(sources_path.read_text(encoding="utf-8"))
-        for item in payload.get("sources", []):
-            ref = TrustedSourceRef.model_validate(item)
-            # Enforce exact trusted values so external overrides cannot alter official targets.
-            if ref.id in _FALLBACK_TRUSTED_SOURCES and ref.value == _FALLBACK_TRUSTED_SOURCES[ref.id].value:
-                loaded[ref.id] = ref
-    except Exception:
-        return dict(_FALLBACK_TRUSTED_SOURCES)
-    return loaded
+
+def load_trusted_sources() -> dict[str, TrustedSourceRef]:
+    """Return a fresh dict mapping to immutable TrustedSourceRef instances."""
+    return dict(_load_trusted_sources_cached())
 
 
 @dataclass(frozen=True)
@@ -297,91 +304,88 @@ def _build_incident_notes(
     )
 
 
-def build_protection_plan(
-    exposure: UserExposureState,
-    assessment_result: RiskAssessmentResult | None = None,
-) -> ProtectionPlan:
-    """Build a deterministic, rule-based protective action workflow linked to official sources."""
-    sources = load_trusted_sources()
-    actions: list[ProtectionAction] = []
+EmergencyLevel = Literal[
+    "EMERGENCY_FINANCIAL_OR_REMOTE_ACCESS",
+    "HIGH_ALERT_EXPOSURE",
+    "PREVENTIVE_TRIAGE",
+]
 
-    received_only = not any(
-        [
-            exposure.clicked_link,
-            exposure.installed_app,
-            exposure.shared_sensitive_info,
-            exposure.transferred_money,
-            exposure.experiencing_coercion,
-        ]
+
+def _resolve_emergency_header(
+    exposure: UserExposureState,
+) -> tuple[EmergencyLevel, str]:
+    """Determine emergency level and headline from user exposure state."""
+    if exposure.transferred_money:
+        return (
+            "EMERGENCY_FINANCIAL_OR_REMOTE_ACCESS",
+            "MONEY TRANSFERRED — ACT IMMEDIATELY (Golden Hour): Contact your bank using its "
+            "official card-back/passbook number, call 1930, and report on cybercrime.gov.in.",
+        )
+    if exposure.shared_sensitive_info or exposure.installed_app:
+        return (
+            "EMERGENCY_FINANCIAL_OR_REMOTE_ACCESS",
+            "ACT IMMEDIATELY: Secure your bank credentials/device now, call your bank via its "
+            "official number, and keep 1930 ready.",
+        )
+    if exposure.experiencing_coercion:
+        return (
+            "HIGH_ALERT_EXPOSURE",
+            "COERCION / THREAT ALERT: Disconnect immediately — real police, CBI, RBI, and courts "
+            "never threaten arrest or demand money over calls or chats.",
+        )
+    if exposure.clicked_link:
+        return (
+            "HIGH_ALERT_EXPOSURE",
+            "LINK CLICKED — HIGH ALERT: Close the webpage immediately, do not enter details, and "
+            "monitor your bank accounts.",
+        )
+    return (
+        "PREVENTIVE_TRIAGE",
+        "RECEIVED MESSAGE ONLY — GOOD PAUSE: You have not acted yet. Do not reply, click, or pay; "
+        "verify through official channels and report if suspicious.",
     )
 
+
+def _build_exposure_actions(
+    exposure: UserExposureState,
+    sources: dict[str, TrustedSourceRef],
+) -> list[ProtectionAction]:
+    """Build prioritized actions specific to the user's reported exposure state."""
+    actions: list[ProtectionAction] = []
+
     if exposure.transferred_money:
-        emergency_level = "EMERGENCY_FINANCIAL_OR_REMOTE_ACCESS"
-        headline = (
-            "MONEY TRANSFERRED — ACT IMMEDIATELY (Golden Hour): Contact your bank using its "
-            "official card-back/passbook number, call 1930, and report on cybercrime.gov.in."
-        )
-        # Strict priority order required when money has been transferred:
-        # 1) Bank via independently obtained official contact info
-        # 2) Call 1930
-        # 3) Visit cybercrime.gov.in
-        actions.append(
-            ProtectionAction(
-                priority="IMMEDIATE",
-                title="1. Contact Your Bank Immediately Using Independently Obtained Official Info",
-                steps=[
-                    "Call the official customer care number printed on the back of your debit/credit card, your official bank passbook, or visit your nearest branch.",
-                    "NEVER call any phone number written inside the suspicious message, screenshot, or email.",
-                    "Ask the bank to freeze disputed transactions, block your UPI ID / cards if needed, and log a fraud dispute with the UTR / transaction ID.",
-                ],
-                trusted_sources=[sources["rbi_consumer_awareness"], sources["rbi_kyc_advisory"]],
-            )
-        )
-        actions.append(
-            ProtectionAction(
-                priority="IMMEDIATE",
-                title="2. Call Financial Cyber Fraud Helpline 1930",
-                steps=[
-                    "Dial 1930 immediately (available 24×7 across India) to initiate rapid inter-bank fund-hold requests.",
-                    "Keep your transaction amount, date/time, bank name, and UTR/UPI reference number ready.",
-                ],
-                trusted_sources=[sources["helpline_1930"]],
-            )
-        )
-        actions.append(
-            ProtectionAction(
-                priority="IMMEDIATE",
-                title="3. File a Complaint on Official Portal cybercrime.gov.in",
-                steps=[
-                    f"Visit {OFFICIAL_PORTAL_URL} and submit your financial cyber fraud report with transaction details and screenshots.",
-                    "Save your acknowledgement number for follow-up with your bank and local police.",
-                ],
-                trusted_sources=[sources["cybercrime_portal"]],
-            )
-        )
-    elif exposure.shared_sensitive_info or exposure.installed_app:
-        emergency_level = "EMERGENCY_FINANCIAL_OR_REMOTE_ACCESS"
-        headline = (
-            "ACT IMMEDIATELY: Secure your bank credentials/device now, call your bank via its "
-            "official number, and keep 1930 ready."
-        )
-    elif exposure.experiencing_coercion:
-        emergency_level = "HIGH_ALERT_EXPOSURE"
-        headline = (
-            "COERCION / THREAT ALERT: Disconnect immediately — real police, CBI, RBI, and courts "
-            "never threaten arrest or demand money over calls or chats."
-        )
-    elif exposure.clicked_link:
-        emergency_level = "HIGH_ALERT_EXPOSURE"
-        headline = (
-            "LINK CLICKED — HIGH ALERT: Close the webpage immediately, do not enter details, and "
-            "monitor your bank accounts."
-        )
-    else:
-        emergency_level = "PREVENTIVE_TRIAGE"
-        headline = (
-            "RECEIVED MESSAGE ONLY — GOOD PAUSE: You have not acted yet. Do not reply, click, or pay; "
-            "verify through official channels and report if suspicious."
+        # Strict priority order: 1) Official bank contact, 2) 1930 helpline, 3) cybercrime.gov.in
+        actions.extend(
+            [
+                ProtectionAction(
+                    priority="IMMEDIATE",
+                    title="1. Contact Your Bank Immediately Using Independently Obtained Official Info",
+                    steps=[
+                        "Call the official customer care number printed on the back of your debit/credit card, your official bank passbook, or visit your nearest branch.",
+                        "NEVER call any phone number written inside the suspicious message, screenshot, or email.",
+                        "Ask the bank to freeze disputed transactions, block your UPI ID / cards if needed, and log a fraud dispute with the UTR / transaction ID.",
+                    ],
+                    trusted_sources=[sources["rbi_consumer_awareness"], sources["rbi_kyc_advisory"]],
+                ),
+                ProtectionAction(
+                    priority="IMMEDIATE",
+                    title="2. Call Financial Cyber Fraud Helpline 1930",
+                    steps=[
+                        "Dial 1930 immediately (available 24x7 across India) to initiate rapid inter-bank fund-hold requests.",
+                        "Keep your transaction amount, date/time, bank name, and UTR/UPI reference number ready.",
+                    ],
+                    trusted_sources=[sources["helpline_1930"]],
+                ),
+                ProtectionAction(
+                    priority="IMMEDIATE",
+                    title="3. File a Complaint on Official Portal cybercrime.gov.in",
+                    steps=[
+                        f"Visit {OFFICIAL_PORTAL_URL} and submit your financial cyber fraud report with transaction details and screenshots.",
+                        "Save your acknowledgement number for follow-up with your bank and local police.",
+                    ],
+                    trusted_sources=[sources["cybercrime_portal"]],
+                ),
+            ]
         )
 
     if exposure.shared_sensitive_info:
@@ -447,7 +451,7 @@ def build_protection_plan(
             )
         )
 
-    if received_only:
+    if not actions:
         actions.append(
             ProtectionAction(
                 priority="PRECAUTIONARY",
@@ -465,17 +469,30 @@ def build_protection_plan(
             )
         )
 
-    if assessment_result is not None:
-        actions.append(_build_category_guidance(assessment_result.assessment.suspected_category, sources))
+    return actions
 
-    # Always ensure emergency reporting access is clearly available even if Gemini failed or evidence is insufficient.
+
+def build_protection_plan(
+    exposure: UserExposureState,
+    assessment_result: RiskAssessmentResult | None = None,
+) -> ProtectionPlan:
+    """Build a deterministic, rule-based protective action workflow linked to official sources."""
+    sources = load_trusted_sources()
+    emergency_level, headline = _resolve_emergency_header(exposure)
+    actions = _build_exposure_actions(exposure, sources)
+
+    if assessment_result is not None:
+        actions.append(
+            _build_category_guidance(assessment_result.assessment.suspected_category, sources)
+        )
+
     if not exposure.transferred_money:
         actions.append(
             ProtectionAction(
                 priority="PRECAUTIONARY",
                 title="Official Indian Cyber Fraud Reporting & Guidance",
                 steps=[
-                    f"Financial Cyber Fraud Helpline: Call {OFFICIAL_HELPLINE} (24×7) if money or credentials may be at risk.",
+                    f"Financial Cyber Fraud Helpline: Call {OFFICIAL_HELPLINE} (24x7) if money or credentials may be at risk.",
                     f"Report suspicious messages, calls, or cyber incidents online at {OFFICIAL_PORTAL_URL}.",
                 ],
                 trusted_sources=[sources["helpline_1930"], sources["cybercrime_portal"]],
@@ -502,13 +519,15 @@ def build_protection_plan(
     )
 
 
-def generate_synthetic_demo_screenshot() -> MediaAttachment:
-    """Create a synthetic in-memory WhatsApp KYC scam screenshot PNG (never saved to disk)."""
+@lru_cache(maxsize=1)
+def _build_synthetic_demo_png_bytes() -> bytes:
+    """Render the synthetic demo PNG bytes once and cache in memory (lazy-imports PIL)."""
+    from PIL import Image, ImageDraw, ImageFont
+
     width, height = 760, 480
     img = Image.new("RGB", (width, height), color=(236, 229, 221))
     draw = ImageDraw.Draw(img)
 
-    # Top WhatsApp-style header bar
     draw.rectangle([(0, 0), (width, 72)], fill=(7, 94, 84))
     try:
         font = ImageFont.load_default(size=17)
@@ -519,7 +538,6 @@ def generate_synthetic_demo_screenshot() -> MediaAttachment:
     draw.text((24, 14), "SYNTHETIC DEMO - +91 98XXXXXX12 (Unknown Sender)", fill=(255, 255, 255), font=font)
     draw.text((24, 42), "Claimed Display Name: SBI KYC Helpdesk Alert", fill=(210, 240, 230), font=small_font)
 
-    # Incoming suspicious message bubble
     draw.rounded_rectangle([(24, 94), (728, 412)], radius=14, fill=(255, 255, 255), outline=(210, 210, 210))
     lines = [
         "URGENT NOTICE - SBI BANK KYC SUSPENDED",
@@ -543,7 +561,12 @@ def generate_synthetic_demo_screenshot() -> MediaAttachment:
 
     buf = io.BytesIO()
     img.save(buf, format="PNG")
-    data = buf.getvalue()
+    return buf.getvalue()
+
+
+def generate_synthetic_demo_screenshot() -> MediaAttachment:
+    """Create a synthetic in-memory WhatsApp KYC scam screenshot PNG (never saved to disk)."""
+    data = _build_synthetic_demo_png_bytes()
     return MediaAttachment(
         kind="image",
         filename="synthetic_kyc_whatsapp_demo.png",

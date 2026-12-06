@@ -549,8 +549,8 @@ class TestComplaintGenerator(unittest.TestCase):
         return ComplaintUserInputs(**kwargs)
 
     def test_txt_draft_contains_required_sections(self) -> None:
-        from complaint_generator import generate_complaint_txt, ComplaintUserInputs
-        from schemas import UserExposureState, MessageChannel
+        from complaint_generator import ComplaintUserInputs, generate_complaint_txt
+        from schemas import MessageChannel, UserExposureState
         result = self._make_result()
         inputs = ComplaintUserInputs(
             incident_date="06 December 2026",
@@ -583,8 +583,8 @@ class TestComplaintGenerator(unittest.TestCase):
         self.assertIn("SMS", txt)
 
     def test_txt_draft_does_not_invent_data_when_inputs_blank(self) -> None:
-        from complaint_generator import generate_complaint_txt, ComplaintUserInputs
-        from schemas import UserExposureState, MessageChannel
+        from complaint_generator import ComplaintUserInputs, generate_complaint_txt
+        from schemas import MessageChannel, UserExposureState
         result = self._make_result()
         inputs = ComplaintUserInputs()
         exposure = UserExposureState()
@@ -594,7 +594,7 @@ class TestComplaintGenerator(unittest.TestCase):
         self.assertIn("do not assume", txt.lower())
 
     def test_missing_info_list_populated_when_inputs_blank(self) -> None:
-        from complaint_generator import _build_missing_info_list, ComplaintUserInputs
+        from complaint_generator import ComplaintUserInputs, _build_missing_info_list
         result = self._make_result()
         inputs = ComplaintUserInputs()
         missing = _build_missing_info_list(result, inputs, False, False)
@@ -608,7 +608,7 @@ class TestComplaintGenerator(unittest.TestCase):
         self.assertIn("bank", joined)
 
     def test_missing_info_empty_when_all_inputs_provided(self) -> None:
-        from complaint_generator import _build_missing_info_list, ComplaintUserInputs
+        from complaint_generator import ComplaintUserInputs, _build_missing_info_list
         result = self._make_result(missing=[])
         inputs = ComplaintUserInputs(
             incident_date="06 Dec 2026",
@@ -623,7 +623,7 @@ class TestComplaintGenerator(unittest.TestCase):
         self.assertEqual(missing, [])
 
     def test_unconfirmed_screenshot_flagged_in_missing_info(self) -> None:
-        from complaint_generator import _build_missing_info_list, ComplaintUserInputs
+        from complaint_generator import ComplaintUserInputs, _build_missing_info_list
         result = self._make_result(sources=["screenshot"])
         inputs = ComplaintUserInputs()
         missing = _build_missing_info_list(result, inputs, screenshot_confirmed=False, audio_confirmed=True)
@@ -631,7 +631,7 @@ class TestComplaintGenerator(unittest.TestCase):
         self.assertIn("screenshot", joined)
 
     def test_unconfirmed_audio_flagged_in_missing_info(self) -> None:
-        from complaint_generator import _build_missing_info_list, ComplaintUserInputs
+        from complaint_generator import ComplaintUserInputs, _build_missing_info_list
         result = self._make_result(sources=["audio"])
         inputs = ComplaintUserInputs()
         missing = _build_missing_info_list(result, inputs, screenshot_confirmed=True, audio_confirmed=False)
@@ -640,8 +640,9 @@ class TestComplaintGenerator(unittest.TestCase):
 
     def test_json_draft_is_valid_json_with_required_keys(self) -> None:
         import json
-        from complaint_generator import generate_complaint_json, ComplaintUserInputs
-        from schemas import UserExposureState, MessageChannel
+
+        from complaint_generator import ComplaintUserInputs, generate_complaint_json
+        from schemas import MessageChannel, UserExposureState
         result = self._make_result()
         inputs = ComplaintUserInputs(incident_date="06 Dec 2026", financial_loss_inr="2000")
         exposure = UserExposureState(clicked_link=True)
@@ -664,7 +665,8 @@ class TestComplaintGenerator(unittest.TestCase):
 
     def test_json_draft_marks_unconfirmed_evidence(self) -> None:
         import json
-        from complaint_generator import generate_complaint_json, ComplaintUserInputs
+
+        from complaint_generator import ComplaintUserInputs, generate_complaint_json
         from schemas import UserExposureState
         result = self._make_result(
             screenshot_text="Fake screenshot text",
@@ -679,7 +681,8 @@ class TestComplaintGenerator(unittest.TestCase):
 
     def test_json_draft_confirmed_evidence_marked_correctly(self) -> None:
         import json
-        from complaint_generator import generate_complaint_json, ComplaintUserInputs
+
+        from complaint_generator import ComplaintUserInputs, generate_complaint_json
         from schemas import UserExposureState
         result = self._make_result(
             screenshot_text="Confirmed screenshot",
@@ -693,7 +696,7 @@ class TestComplaintGenerator(unittest.TestCase):
         self.assertEqual(ss["confirmation_notice"], "[USER-CONFIRMED]")
 
     def test_txt_exposure_summary_reflects_actions_taken(self) -> None:
-        from complaint_generator import generate_complaint_txt, ComplaintUserInputs
+        from complaint_generator import ComplaintUserInputs, generate_complaint_txt
         from schemas import UserExposureState
         result = self._make_result()
         inputs = ComplaintUserInputs()
@@ -707,9 +710,9 @@ class TestComplaintGenerator(unittest.TestCase):
 
     def test_defanged_links_appear_in_txt(self) -> None:
         """Links in the complaint draft must be defanged (non-clickable)."""
-        from complaint_generator import generate_complaint_txt, ComplaintUserInputs
-        from schemas import UserExposureState
+        from complaint_generator import ComplaintUserInputs, generate_complaint_txt
         from risk_engine import assess_risk
+        from schemas import UserExposureState
         msg = "Click here: http://bit.ly/fake-kyc"
         assessment = _make_assessment(category=ScamCategory.BANK_KYC_PHISHING)
         result = assess_risk(msg, assessment)
@@ -804,6 +807,243 @@ class TestFamilyProtectionMode(unittest.TestCase):
             msg = generate_family_warning(result, lang)
             self.assertGreater(len(msg.strip()), 50)
             self.assertIn("1930", msg)
+
+
+class TestPerformanceAndStateRegressions(unittest.TestCase):
+    """Regression tests for Streamlit session caching, lazy fallbacks, immutability, and client reuse."""
+
+    def test_trusted_sources_cached_and_caller_mutation_isolated(self) -> None:
+        from pydantic import ValidationError
+
+        s1 = load_trusted_sources()
+        helpline_ref = s1["helpline_1930"]
+        with self.assertRaises(ValidationError):
+            helpline_ref.value = "9999"  # type: ignore[misc]
+
+        s1.clear()
+        s2 = load_trusted_sources()
+        self.assertIn("helpline_1930", s2)
+        self.assertEqual(s2["helpline_1930"].value, OFFICIAL_HELPLINE)
+
+    def test_prepared_corpus_skips_tokenization_on_exact_match_and_caches_tokens(self) -> None:
+        from risk_engine import _PreparedCorpus
+
+        prepared = _PreparedCorpus("Urgent notice: share your OTP 123456 immediately.")
+        self.assertTrue(prepared.matches_quote("share your OTP"))
+        self.assertIsNone(prepared._tokens, "Exact substring match must not allocate token set")
+
+        self.assertTrue(prepared.matches_quote("Urgent notice share OTP immediately"))
+        first_tokens_obj = prepared._tokens
+        self.assertIsNotNone(first_tokens_obj)
+
+        self.assertFalse(prepared.matches_quote("completely unrelated lottery winner phrase"))
+        self.assertIs(prepared._tokens, first_tokens_obj, "Token set must be reused across checks")
+
+    def test_detect_deterministic_flags_reuses_precomputed_urls(self) -> None:
+        from unittest.mock import patch
+
+        import risk_engine
+
+        text = "Pay Rs 5000 fine immediately at http://bit.ly/fakekyc"
+        pre_urls = risk_engine.inspect_urls_in_text(text)
+        with patch.object(risk_engine, "inspect_urls_in_text", wraps=risk_engine.inspect_urls_in_text) as spy:
+            flags = risk_engine.detect_deterministic_flags(text, precomputed_urls=pre_urls)
+            self.assertEqual(spy.call_count, 0)
+        self.assertTrue(any("bit[.]ly" in f for f in flags))
+
+    def test_genai_client_reused_with_bounded_timeout_and_closed_cleanly(self) -> None:
+        from unittest.mock import MagicMock, patch
+
+        import gemini_service
+
+        gemini_service.close_cached_clients()
+        fake_client = MagicMock()
+        raw_secret = "AIzaSyUnitTestSecretKeyDoNotStorePlain"
+        try:
+            with patch.object(gemini_service.genai, "Client", return_value=fake_client) as mock_cls:
+                c1 = gemini_service._get_genai_client(raw_secret)
+                c2 = gemini_service._get_genai_client(raw_secret)
+                self.assertIs(c1, c2)
+                self.assertEqual(mock_cls.call_count, 1)
+                _, kwargs = mock_cls.call_args
+                self.assertEqual(kwargs["http_options"].timeout, gemini_service.DEFAULT_HTTP_TIMEOUT_MS)
+                for key_tuple in gemini_service._CLIENT_CACHE:
+                    self.assertNotIn(raw_secret, key_tuple[0])
+
+            gemini_service.close_cached_clients()
+            fake_client.close.assert_called_once()
+            self.assertEqual(len(gemini_service._CLIENT_CACHE), 0)
+        finally:
+            gemini_service.close_cached_clients()
+
+    def test_session_media_cache_avoids_revalidation_and_evicts_stale_uploads(self) -> None:
+        from unittest.mock import patch
+
+        from PIL import Image
+
+        import app as app_mod
+
+        img_buf = io.BytesIO()
+        Image.new("RGB", (64, 64), color=(10, 20, 30)).save(img_buf, format="PNG")
+        img_upload = io.BytesIO(img_buf.getvalue())
+        img_upload.name = "test_shot.png"  # type: ignore[attr-defined]
+
+        wav_buf = io.BytesIO()
+        with wave.open(wav_buf, "wb") as w:
+            w.setnchannels(1)
+            w.setsampwidth(2)
+            w.setframerate(8000)
+            w.writeframes(b"\x01\x00" * 16000)
+        wav_upload = io.BytesIO(wav_buf.getvalue())
+        wav_upload.name = "test_voice.wav"  # type: ignore[attr-defined]
+
+        fake_state: dict[str, object] = {}
+        with (
+            patch.object(app_mod.st, "session_state", fake_state),
+            patch.object(app_mod, "validate_image_attachment", wraps=app_mod.validate_image_attachment) as img_spy,
+            patch.object(app_mod, "validate_audio_attachment", wraps=app_mod.validate_audio_attachment) as aud_spy,
+        ):
+            imgs1, auds1, errs1, _ = app_mod._collect_validated_media([img_upload], None, wav_upload, None)
+            self.assertEqual(errs1, [])
+            self.assertEqual(len(imgs1), 1)
+            self.assertEqual(len(auds1), 1)
+            self.assertEqual(img_spy.call_count, 1)
+            self.assertEqual(aud_spy.call_count, 1)
+
+            # Second rerun with unchanged uploads must reuse session cache (0 re-validations)
+            imgs2, auds2, errs2, _ = app_mod._collect_validated_media([img_upload], None, wav_upload, None)
+            self.assertEqual(errs2, [])
+            self.assertIs(imgs1[0], imgs2[0])
+            self.assertIs(auds1[0], auds2[0])
+            self.assertEqual(img_spy.call_count, 1)
+            self.assertEqual(aud_spy.call_count, 1)
+
+            # Removing uploads must immediately evict cached media from session memory
+            app_mod._collect_validated_media([], None, None, None)
+            self.assertEqual(len(fake_state["validated_media_cache"]), 0)  # type: ignore[arg-type]
+
+    def test_protection_plan_and_risk_rescore_skip_unchanged_inputs(self) -> None:
+        from unittest.mock import patch
+
+        import app as app_mod
+
+        assessment = _make_assessment(
+            category=ScamCategory.BANK_KYC_PHISHING,
+            extracted_screenshot_text="Share your OTP now",
+            sources_analyzed=["screenshot"],
+        )
+        initial_res = assess_risk("", assessment, screenshot_confirmed=False)
+        fake_state: dict[str, object] = {
+            "assessment_result": initial_res,
+            "last_analyzed_text": "",
+            "confirmed_screenshot_text": "Share your OTP now",
+            "confirmed_audio_transcript": "",
+            "screenshot_confirmed": False,
+            "audio_confirmed": True,
+            "last_risk_signature": app_mod._compute_risk_signature(
+                "", assessment, "Share your OTP now", "", False, True
+            ),
+            "cached_protection_plan": None,
+            "cached_protection_plan_key": None,
+        }
+
+        with (
+            patch.object(app_mod.st, "session_state", fake_state),
+            patch.object(app_mod, "build_protection_plan", wraps=app_mod.build_protection_plan) as plan_spy,
+            patch.object(app_mod, "assess_risk", wraps=app_mod.assess_risk) as risk_spy,
+        ):
+            exp = UserExposureState(clicked_link=True)
+            p1 = app_mod._get_or_build_protection_plan(exp, initial_res)
+            p2 = app_mod._get_or_build_protection_plan(exp, initial_res)
+            self.assertIs(p1, p2)
+            self.assertEqual(plan_spy.call_count, 1)
+
+            # Unchanged confirmation state skips assess_risk
+            app_mod._reevaluate_with_confirmed_evidence()
+            self.assertEqual(risk_spy.call_count, 0)
+
+            # Confirming screenshot triggers assess_risk and invalidates cached plan
+            fake_state["screenshot_confirmed"] = True
+            app_mod._reevaluate_with_confirmed_evidence()
+            self.assertEqual(risk_spy.call_count, 1)
+            self.assertIsNone(fake_state["cached_protection_plan"])
+
+    def test_duplicate_analyze_skips_gemini_and_lazy_fallback_runs_only_on_error(self) -> None:
+        from unittest.mock import patch
+
+        import app as app_mod
+        from gemini_service import GeminiNetworkError
+        from schemas import MessageChannel, OutputLanguage
+
+        fake_state: dict[str, object] = {}
+        mock_assm = _make_assessment(category=ScamCategory.BANK_KYC_PHISHING, model_risk_signal="high")
+
+        with patch.object(app_mod.st, "session_state", fake_state):
+            app_mod._init_session_state()
+            fake_state["selected_channel"] = MessageChannel.SMS.value
+            fake_state["output_language"] = OutputLanguage.ENGLISH.value
+
+            with (
+                patch.object(app_mod, "analyze_suspicious_submission", return_value=mock_assm) as gem_spy,
+                patch.object(app_mod, "detect_deterministic_flags", wraps=app_mod.detect_deterministic_flags) as fb_spy,
+            ):
+                msg = "Pay Rs 5000 fine at http://bit.ly/fakekyc"
+                app_mod._handle_analysis_submission(msg, [], [], [], ())
+                app_mod._handle_analysis_submission(msg, [], [], [], ())
+                self.assertEqual(gem_spy.call_count, 1, "Identical consecutive Analyze click must not re-call Gemini")
+                self.assertEqual(fb_spy.call_count, 0, "Fallback scan must not run when Gemini succeeds")
+
+            # On Gemini failure, lazy fallback must populate flags and URLs
+            with (
+                patch.object(app_mod, "analyze_suspicious_submission", side_effect=GeminiNetworkError("offline")),
+                patch.object(app_mod, "inspect_urls_in_text", wraps=app_mod.inspect_urls_in_text) as url_spy,
+            ):
+                app_mod._handle_analysis_submission("Click http://bit.ly/offlinecheck", [], [], [], ())
+                self.assertEqual(url_spy.call_count, 1, "Fallback must inspect URLs only once")
+                self.assertTrue(len(fake_state["local_fallback_urls"]) == 1)  # type: ignore[arg-type]
+
+            # Reset clears all sensitive & derived keys including cg_* form fields
+            fake_state["cg_utr"] = "UTR999999"
+            fake_state["cg_sender"] = "+919999999999"
+            fake_state["validated_media_cache"] = {"dummy": object()}
+            app_mod._clear_session()
+            self.assertEqual(fake_state["cg_utr"], "")
+            self.assertEqual(fake_state["cg_sender"], "")
+            self.assertEqual(fake_state["validated_media_cache"], {})
+            self.assertIsNone(fake_state["assessment_result"])
+
+    def test_complaint_draft_uses_user_edited_confirmed_media_text(self) -> None:
+        import json
+
+        from complaint_generator import (
+            ComplaintUserInputs,
+            generate_complaint_json,
+            generate_complaint_txt,
+        )
+
+        assm = _make_assessment(
+            category=ScamCategory.BANK_KYC_PHISHING,
+            extracted_screenshot_text="RAW_OCR_MISTAKE_TEXT",
+            sources_analyzed=["screenshot"],
+        )
+        res = assess_risk("", assm, confirmed_screenshot_text="USER_CORRECTED_SCREENSHOT_TEXT", screenshot_confirmed=True)
+        txt = generate_complaint_txt(
+            res,
+            UserExposureState(),
+            ComplaintUserInputs(),
+            screenshot_confirmed=True,
+            confirmed_screenshot_text="USER_CORRECTED_SCREENSHOT_TEXT",
+        )
+        raw_json = generate_complaint_json(
+            res,
+            UserExposureState(),
+            ComplaintUserInputs(),
+            screenshot_confirmed=True,
+            confirmed_screenshot_text="USER_CORRECTED_SCREENSHOT_TEXT",
+        )
+        self.assertIn("USER_CORRECTED_SCREENSHOT_TEXT", txt)
+        self.assertNotIn("RAW_OCR_MISTAKE_TEXT", txt)
+        self.assertEqual(json.loads(raw_json)["evidence"]["screenshot_text"]["content"], "USER_CORRECTED_SCREENSHOT_TEXT")
 
 
 if __name__ == "__main__":

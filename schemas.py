@@ -2,13 +2,13 @@
 
 from __future__ import annotations
 
-from enum import Enum
-from typing import Literal, Optional
+from enum import StrEnum
+from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 
-class ScamCategory(str, Enum):
+class ScamCategory(StrEnum):
     """Supported scam categories for classification."""
 
     BANK_KYC_PHISHING = "Bank KYC phishing"
@@ -21,7 +21,7 @@ class ScamCategory(str, Enum):
     OTHER_OR_INSUFFICIENT = "Other or insufficient evidence"
 
 
-class MessageChannel(str, Enum):
+class MessageChannel(StrEnum):
     """Communication channel where the suspicious message was received."""
 
     SMS = "SMS"
@@ -31,7 +31,7 @@ class MessageChannel(str, Enum):
     OTHER = "Other / Unknown"
 
 
-class OutputLanguage(str, Enum):
+class OutputLanguage(StrEnum):
     """Preferred language for user-facing explanations."""
 
     ENGLISH = "English"
@@ -53,7 +53,7 @@ class MediaAttachment(BaseModel):
     mime_type: str
     data: bytes
     size_bytes: int
-    duration_seconds: Optional[float] = None
+    duration_seconds: float | None = None
     source_label: str = ""
 
 
@@ -134,7 +134,7 @@ class GeminiScamAssessment(BaseModel):
         default_factory=list,
         description="Any additional overlapping scam categories observed.",
     )
-    claimed_organization: Optional[str] = Field(
+    claimed_organization: str | None = Field(
         default=None,
         description=(
             "Organization, bank, police agency, or government body the sender claims "
@@ -148,7 +148,7 @@ class GeminiScamAssessment(BaseModel):
             "inputs show and why warning signs exist, without claiming proof of fraud or safety."
         ),
     )
-    extracted_screenshot_text: Optional[str] = Field(
+    extracted_screenshot_text: str | None = Field(
         default=None,
         description=(
             "Visible text extracted from uploaded screenshot(s), or null if no screenshot was provided. "
@@ -162,7 +162,7 @@ class GeminiScamAssessment(BaseModel):
             "WhatsApp/SMS UI cues, or collect prompts (never execute QR codes or URLs)."
         ),
     )
-    audio_transcript: Optional[str] = Field(
+    audio_transcript: str | None = Field(
         default=None,
         description=(
             "Transcript of uploaded or recorded audio in its original spoken language/script "
@@ -276,7 +276,7 @@ class URLInspectionResult(BaseModel):
     """Offline structural inspection of a single extracted URL (never fetched or executed)."""
 
     defanged_url: str
-    hostname: Optional[str] = None
+    hostname: str | None = None
     is_ip_address: bool = False
     is_shortener: bool = False
     has_embedded_credentials: bool = False
@@ -302,7 +302,7 @@ class RiskAssessmentResult(BaseModel):
     risk_level: RiskLevelLabel
     risk_score: int = Field(..., ge=0, le=100)
     insufficient_evidence: bool = False
-    insufficient_evidence_reason: Optional[str] = None
+    insufficient_evidence_reason: str | None = None
     triggered_indicators: list[TriggeredRuleScore] = Field(default_factory=list)
     validated_gemini_indicators: list[SuspiciousIndicator] = Field(default_factory=list)
     rejected_unverified_indicators: list[SuspiciousIndicator] = Field(default_factory=list)
@@ -315,7 +315,9 @@ class RiskAssessmentResult(BaseModel):
 
 
 class TrustedSourceRef(BaseModel):
-    """Official hardcoded trusted source loaded from trusted_sources.json."""
+    """Official hardcoded trusted source loaded from trusted_sources.json (immutable)."""
+
+    model_config = ConfigDict(frozen=True)
 
     id: str
     name: str

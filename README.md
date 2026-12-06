@@ -115,14 +115,18 @@ All suspicious URLs are displayed as defanged plain text (`hxxps://bit[.]ly/...`
 
 ```
 ScamSaathi-AI/
-├── app.py                    # Streamlit UI, session management, security controls
-├── risk_engine.py            # Deterministic risk scoring, URL inspector, evidence validator
-├── gemini_service.py         # google-genai SDK integration, media validation
+├── app.py                    # Streamlit UI orchestration and session/media state
+├── ui_components.py          # Reusable Streamlit presentation components
+├── ui_styles.py              # Design tokens, CSS, HTML escaping, and sanitization
+├── risk_engine.py            # Deterministic risk scoring, evidence validator, negation
+├── url_inspector.py          # Offline structural URL inspection & defanging
+├── gemini_service.py         # google-genai SDK integration, client reuse, media validation
 ├── complaint_generator.py    # Complaint draft and family warning generators
-├── actions.py                # Protection plans, trusted sources, synthetic demos
+├── actions.py                # Protection plans, cached trusted sources, synthetic demos
 ├── schemas.py                # Pydantic v2 models for all structured data
 ├── trusted_sources.json      # Hardcoded official Indian cyber-crime resources
-├── test_scamsaathi.py        # Automated unit test suite (50 tests)
+├── test_scamsaathi.py        # Automated unit & regression test suite (58 tests)
+├── OPTIMIZATION_REPORT.md    # Baseline, optimization, and refactoring report
 ├── requirements.txt          # Python dependencies
 ├── .env.example              # Environment variable template (no secrets)
 ├── .gitignore                # Excludes .env, .venv, __pycache__, secrets
@@ -135,12 +139,12 @@ ScamSaathi-AI/
 
 ## Test Results
 
-Automated test suite: **50 tests, 50 passed, 0 failed, 0 errors**
+Automated test suite: **58 tests, 58 passed, 0 failed, 0 errors**
 
 ```
 python -m unittest discover -v
 ...
-Ran 50 tests in ~0.2s
+Ran 58 tests in ~2–3s
 OK
 ```
 
@@ -153,6 +157,7 @@ OK
 | `TestEvidenceValidationRegressions` | 8 | Unconfirmed screenshot/audio excluded, confirmation enables scoring, user corrections, hallucinated URLs, negation, visual-only observations |
 | `TestComplaintGenerator` | 10 | Required sections, no fabrication, missing info detection, unconfirmed media tagging, JSON structure, download content, defanged links |
 | `TestFamilyProtectionMode` | 9 | All 4 languages, all 8 categories, no clickable links, claimed-org injection, fallback for insufficient evidence |
+| `TestPerformanceAndStateRegressions` | 8 | Immutable trusted-source cache, lazy corpus tokenization, URL reuse, bounded client reuse/cleanup, session media cache & eviction, duplicate-Analyze guard, lazy fallback, user-edited media in drafts |
 
 ---
 
